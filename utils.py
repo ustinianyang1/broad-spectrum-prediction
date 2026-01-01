@@ -62,31 +62,6 @@ class ProgressTracker:
             self.pbar.set_description(desc)
 
 
-class BatchProcessor:
-    """
-    Batch processor for large datasets.
-    """
-    def __init__(self, batch_size: int = 1000):
-        self.batch_size = batch_size
-    
-    def process(self, data: List[Any], func: callable, **kwargs) -> List[Any]:
-        """
-        Process data in batches using the provided function.
-        """
-        results = []
-        total_batches = (len(data) + self.batch_size - 1) // self.batch_size
-        
-        for i in range(total_batches):
-            start_idx = i * self.batch_size
-            end_idx = min((i + 1) * self.batch_size, len(data))
-            batch = data[start_idx:end_idx]
-            
-            batch_results = func(batch, **kwargs)
-            results.extend(batch_results)
-        
-        return results
-
-
 class ModelManager:
     """
     Manager for saving and loading models.
@@ -136,13 +111,13 @@ class ResultsManager:
             if not os.path.exists(config['results_path']):
                 os.makedirs(config['results_path'], exist_ok=True)
             
-            # Generate timestamp for unique filenames
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            # Get current timestamp for metrics
+            current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
             
             # Save classification report
             if 'classification_report' in results:
                 report_path = os.path.join(
-                    config['results_path'], f"classification_report_{timestamp}.txt"
+                    config['results_path'], "classification_report.txt"
                 )
                 with open(report_path, 'w') as f:
                     f.write(results['classification_report'])
@@ -150,7 +125,7 @@ class ResultsManager:
             # Save confusion matrix
             if 'confusion_matrix' in results:
                 cm_path = os.path.join(
-                    config['results_path'], f"confusion_matrix_{timestamp}.npy"
+                    config['results_path'], "confusion_matrix.npy"
                 )
                 np.save(cm_path, results['confusion_matrix'])
             
@@ -158,10 +133,10 @@ class ResultsManager:
             metrics = {
                 'kappa': results.get('kappa', None),
                 'accuracy': results.get('accuracy', None),
-                'timestamp': timestamp
+                'timestamp': current_time
             }
             metrics_path = os.path.join(
-                config['results_path'], f"metrics_summary_{timestamp}.csv"
+                config['results_path'], "metrics_summary.csv"
             )
             pd.DataFrame([metrics]).to_csv(metrics_path, index=False)
             
@@ -214,32 +189,6 @@ class DataValidator:
         except Exception as e:
             logging.error(f"Dataset validation failed: {str(e)}")
             return False
-    
-    @staticmethod
-    def validate_smiles(smiles: str) -> bool:
-        """
-        Validate SMILES string format.
-        """
-        try:
-            if not smiles or not isinstance(smiles, str):
-                return False
-            
-            # Basic SMILES validation (more permissive)
-            return True  # RDKit will handle the actual validation
-            
-        except Exception as e:
-            logging.error(f"SMILES validation failed: {str(e)}")
-            return False
-
-
-def create_directories(model_config: Dict[str, Any]) -> None:
-    """
-    Create necessary directories for the project.
-    """
-    # Create models directory
-    model_dir = os.path.dirname(model_config['model_path'])
-    if model_dir and not os.path.exists(model_dir):
-        os.makedirs(model_dir, exist_ok=True)
 
 
 def print_config(config: Dict[str, Any]) -> None:

@@ -35,21 +35,21 @@ class AntimicrobialClassifier:
     """
     
     def __init__(self):
+        # Set up logging (only called once)
         self.logger = setup_logging(LOGGING_CONFIG)
         
         # Create necessary directories
-        model_dir = os.path.dirname(MODEL_CONFIG['model_path'])
-        if model_dir and not os.path.exists(model_dir):
-            os.makedirs(model_dir, exist_ok=True)
+        from pathlib import Path
+        
+        # Create models directory
+        model_dir = Path(MODEL_CONFIG['model_path']).parent
+        model_dir.mkdir(parents=True, exist_ok=True)
         
         # Create results directory
-        if not os.path.exists(OUTPUT_CONFIG['results_path']):
-            os.makedirs(OUTPUT_CONFIG['results_path'], exist_ok=True)
+        results_dir = Path(OUTPUT_CONFIG['results_path'])
+        results_dir.mkdir(parents=True, exist_ok=True)
         
-        # Create logs directory
-        log_dir = os.path.dirname(LOGGING_CONFIG['log_file'])
-        if log_dir and not os.path.exists(log_dir):
-            os.makedirs(log_dir, exist_ok=True)
+        # Log directory is created in setup_logging
         
         # Print configuration
         config = {
@@ -117,6 +117,9 @@ class AntimicrobialClassifier:
                     random_state=DATASET_CONFIG['random_seed']
                 ).reset_index(drop=True)
                 print(f"\nSampled {len(self.df)} rows for testing")
+                print(f"⚠️  INFO: Using sampled dataset. For full results, set sample_size to None in config.py")
+            else:
+                print(f"\nUsing complete dataset with {len(self.df)} rows")
             
             return True
             
@@ -152,11 +155,13 @@ class AntimicrobialClassifier:
             label_col = DATASET_CONFIG['label_col']
             
             # Remove entries with missing SMILES
+            smiles_missing = self.df[smiles_col].isnull().sum()
             self.df = self.df.dropna(subset=[smiles_col]).copy()
             print(f"Removed {initial_size - len(self.df)} rows with missing SMILES")
             print(f"Remaining samples: {len(self.df)}")
             
             # Remove entries with missing labels
+            labels_missing = self.df[label_col].isnull().sum()
             self.df = self.df.dropna(subset=[label_col])
             print(f"Removed {initial_size - len(self.df)} rows with missing labels")
             print(f"Final samples: {len(self.df)}")
@@ -176,9 +181,23 @@ class AntimicrobialClassifier:
             # Print class distribution
             print(f"\nClass distribution:")
             class_counts = self.df[label_col].value_counts()
+            total_samples = len(self.df)
+            
+            # Check for class imbalance
+            max_count = class_counts.max()
+            min_count = class_counts.min()
+            imbalance_ratio = max_count / min_count if min_count > 0 else float('inf')
+            
             for label, count in class_counts.items():
-                percentage = (count / len(self.df)) * 100
+                percentage = (count / total_samples) * 100
                 print(f"  {label}: {count} ({percentage:.2f}%)")
+            
+            # Add imbalance warning
+            if imbalance_ratio > 5:
+                print(f"\n⚠️  WARNING: Dataset is highly imbalanced")
+                print(f"   Max class count: {max_count}, Min class count: {min_count}")
+                print(f"   Imbalance ratio: {imbalance_ratio:.2f} : 1")
+                print(f"   SMOTE will be applied to balance the training set")
             
             return True
             
@@ -187,6 +206,27 @@ class AntimicrobialClassifier:
             print(f"\nERROR: Unexpected error during preprocessing: {e}")
             return False
     
+    def generate_fingerprint(self, smiles):
+        """
+        Generate fingerprint for a single SMILES string.
+        """
+        try:
+            # Generate molecule from SMILES
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is not None:
+                # Generate Morgan fingerprint using new API
+                fp_gen = rdFingerprintGenerator.GetMorganGenerator(
+                    radius=FINGERPRINT_CONFIG['radius'],
+                    fpSize=FINGERPRINT_CONFIG['n_bits']
+                )
+                fp = np.array(fp_gen.GetFingerprint(mol))
+                return fp
+            else:
+                return None
+        except Exception as e:
+            self.logger.warning(f"Error processing SMILES {smiles}: {e}")
+            return None
+
     def generate_fingerprints(self):
         """
         Generate Morgan Fingerprints from SMILES strings.
@@ -201,41 +241,30 @@ class AntimicrobialClassifier:
             fingerprints = []
             valid_indices = []
             invalid_count = 0
+            total_compounds = len(smiles_list)
             
             print(f"\nGenerating Morgan Fingerprints (Radius={FINGERPRINT_CONFIG['radius']}, nBits={FINGERPRINT_CONFIG['n_bits']})")
-            print(f"Total compounds: {len(smiles_list)}")
+            print(f"Total compounds: {total_compounds}")
             
             # Use progress tracker
-            with ProgressTracker(len(smiles_list), show=FINGERPRINT_CONFIG['show_progress']) as tracker:
+            with ProgressTracker(total_compounds, show=FINGERPRINT_CONFIG['show_progress']) as tracker:
                 # Process in batches
                 batch_size = FINGERPRINT_CONFIG['batch_size']
-                total_batches = (len(smiles_list) + batch_size - 1) // batch_size
+                total_batches = (total_compounds + batch_size - 1) // batch_size
                 
                 for batch_idx in range(total_batches):
                     start_idx = batch_idx * batch_size
-                    end_idx = min((batch_idx + 1) * batch_size, len(smiles_list))
+                    end_idx = min((batch_idx + 1) * batch_size, total_compounds)
                     batch = smiles_list[start_idx:end_idx]
                     
                     for idx_in_batch, smiles in enumerate(batch):
-                        try:
-                            # Generate molecule from SMILES
-                            mol = Chem.MolFromSmiles(smiles)
-                            if mol is not None:
-                                # Generate Morgan fingerprint using new API
-                                fp_gen = rdFingerprintGenerator.GetMorganGenerator(
-                                    radius=FINGERPRINT_CONFIG['radius'],
-                                    fpSize=FINGERPRINT_CONFIG['n_bits']
-                                )
-                                fp = np.array(fp_gen.GetFingerprint(mol))
-                                fingerprints.append(fp)
-                                valid_indices.append(start_idx + idx_in_batch)
-                            else:
-                                invalid_count += 1
-                                self.logger.warning(f"Failed to parse SMILES: {smiles}")
-                        
-                        except Exception as e:
+                        fp = self.generate_fingerprint(smiles)
+                        if fp is not None:
+                            fingerprints.append(fp)
+                            valid_indices.append(start_idx + idx_in_batch)
+                        else:
                             invalid_count += 1
-                            self.logger.warning(f"Error processing SMILES {smiles}: {e}")
+                            self.logger.warning(f"Failed to parse SMILES: {smiles}")
                         
                         # Update progress
                         tracker.update(1)
@@ -247,6 +276,11 @@ class AntimicrobialClassifier:
             print(f"\nSuccessfully generated fingerprints for {len(fingerprints)} compounds")
             print(f"Failed to parse {invalid_count} SMILES strings")
             print(f"Final feature matrix shape: {self.X.shape}")
+            
+            # Add warning for SMILES parsing failures
+            if invalid_count > 0:
+                print(f"\n⚠️  WARNING: Failed to parse {invalid_count} SMILES strings ({invalid_count/total_compounds:.2%} of total)")
+                print("   These compounds have been excluded from the analysis.")
             
             return True
             
@@ -351,10 +385,13 @@ class AntimicrobialClassifier:
         print("=" * 80)
         
         try:
+            import time
+            
             print(f"\nInitializing RandomForestClassifier...")
             print(f"  n_estimators: {MODEL_CONFIG['n_estimators']}")
             print(f"  n_jobs: {MODEL_CONFIG['n_jobs']}")
             print(f"  random_state: {MODEL_CONFIG['random_state']}")
+            print(f"  Model type: {MODEL_CONFIG['model_type']}")
             
             self.model = RandomForestClassifier(
                 n_estimators=MODEL_CONFIG['n_estimators'],
@@ -363,15 +400,20 @@ class AntimicrobialClassifier:
             )
             
             print(f"\nTraining model on {len(self.X_train_res)} samples...")
+            start_time = time.time()
+            
+            # Train the model
             self.model.fit(self.X_train_res, self.y_train_res)
-            print("Training completed!")
+            
+            training_time = time.time() - start_time
+            print(f"Training completed in {training_time:.2f} seconds!")
             
             # Save model if configured
             if MODEL_CONFIG['save_model']:
                 if ModelManager.save_model(self.model, MODEL_CONFIG['model_path']):
                     print(f"\nModel saved to: {MODEL_CONFIG['model_path']}")
                 else:
-                    print(f"\nFailed to save model")
+                    print(f"\n⚠️  WARNING: Failed to save model")
             
             return True
             
@@ -379,7 +421,7 @@ class AntimicrobialClassifier:
             self.logger.error(f"Error training model: {e}", exc_info=True)
             print(f"\nERROR: Unexpected error during model training: {e}")
             return False
-    
+
     def evaluate_model(self):
         """
         Evaluate the trained model.
@@ -390,8 +432,14 @@ class AntimicrobialClassifier:
         print("=" * 80)
         
         try:
+            import time
+            
             # Predictions
+            print(f"\nMaking predictions on test set...")
+            start_time = time.time()
             y_pred = self.model.predict(self.X_test)
+            prediction_time = time.time() - start_time
+            print(f"Predictions completed in {prediction_time:.2f} seconds!")
             
             # Calculate metrics
             kappa = cohen_kappa_score(self.y_test, y_pred)
@@ -420,9 +468,14 @@ class AntimicrobialClassifier:
             print(f"Paper's reported best score: ~0.68")
             
             if kappa >= 0.68:
-                print(f"Your model matches or exceeds the paper's performance!")
+                print(f"✅ SUCCESS: Your model matches or exceeds the paper's performance!")
             else:
-                print(f"Your model is below the paper's performance")
+                print(f"⚠️  WARNING: Your model is below the paper's performance")
+                print(f"   To improve performance, consider:")
+                print(f"   - Using the complete dataset")
+                print(f"   - Increasing n_estimators in config.py")
+                print(f"   - Adjusting fingerprint parameters (radius, n_bits)")
+                print(f"   - Using different feature generation methods")
             
             print(f"\n{'='*80}")
             print("CLASSIFICATION REPORT")
@@ -450,7 +503,7 @@ class AntimicrobialClassifier:
                 if ResultsManager.save_results(self.results, OUTPUT_CONFIG):
                     print(f"\nResults saved to: {OUTPUT_CONFIG['results_path']}")
                 else:
-                    print(f"\nFailed to save results")
+                    print(f"\n⚠️  WARNING: Failed to save results")
             
             return True
             
